@@ -100,6 +100,19 @@ def charger_ndf() -> pd.DataFrame:
     return df
 
 
+def supprimer_ndf(row: pd.Series):
+    """Supprime la ligne ET son justificatif dans le Storage."""
+    url = row.get("url_justificatif") or ""
+    marker = "/justificatifs/"
+    if marker in url:
+        path = url.split(marker, 1)[1].split("?")[0]
+        try:
+            sb.storage.from_("justificatifs").remove([path])
+        except Exception:
+            pass  # le fichier n'existe plus : on supprime quand même la ligne
+    sb.table("notes_de_frais").delete().eq("id", row["id"]).execute()
+
+
 # ---------- Export Excel ----------
 def generer_excel(df: pd.DataFrame) -> bytes:
     from openpyxl import Workbook
@@ -297,13 +310,16 @@ with tab_add:
         if cam:
             file_bytes, filename, mime = cam.getvalue(), "photo.jpg", "image/jpeg"
 
-    # Pré-remplissage OCR
-    if file_bytes and "ocr_result" not in st.session_state:
-        if st.secrets.get("ANTHROPIC_API_KEY"):
-            with st.spinner("Lecture automatique du justificatif…"):
-                st.session_state["ocr_result"] = ocr_justificatif(file_bytes, mime) or {}
-        else:
-            st.session_state["ocr_result"] = {}
+    # Pré-remplissage OCR — relancé à chaque NOUVEAU fichier (empreinte nom+taille)
+    if file_bytes:
+        file_key = f"{filename}_{len(file_bytes)}"
+        if st.session_state.get("ocr_file_key") != file_key:
+            if st.secrets.get("ANTHROPIC_API_KEY"):
+                with st.spinner("Lecture automatique du justificatif…"):
+                    st.session_state["ocr_result"] = ocr_justificatif(file_bytes, mime) or {}
+            else:
+                st.session_state["ocr_result"] = {}
+            st.session_state["ocr_file_key"] = file_key
     ocr = st.session_state.get("ocr_result", {}) if file_bytes else {}
 
     with st.form("form_ndf", clear_on_submit=True):
@@ -340,6 +356,7 @@ with tab_add:
                     "url_justificatif": url, "nom_fichier": filename,
                 })
                 st.session_state.pop("ocr_result", None)
+                st.session_state.pop("ocr_file_key", None)
                 charger_ndf.clear()
                 st.success(f"✅ {fourn} — {ttc:.2f} € enregistré.")
 
@@ -375,6 +392,20 @@ with tab_liste:
                 "date_facture": st.column_config.DateColumn("Date", format="DD/MM/YYYY"),
             },
         )
+
+        with st.expander("🗑️ Supprimer un frais"):
+            options = {
+                f"{r['date_facture']:%d/%m/%Y} — {r['fournisseur']} — {r['montant_ttc']:.2f} €": r
+                for _, r in m.iterrows()
+            }
+            if options:
+                choix = st.selectbox("Frais à supprimer", list(options.keys()))
+                confirme = st.checkbox("Je confirme la suppression (ligne + justificatif) — irréversible")
+                if st.button("Supprimer définitivement", type="secondary", disabled=not confirme):
+                    supprimer_ndf(options[choix])
+                    charger_ndf.clear()
+                    st.success("Frais supprimé.")
+                    st.rerun()
 
 # ---------- Onglet Rapprochement ----------
 with tab_rappro:
