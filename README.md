@@ -50,3 +50,20 @@ date ± N jours) et valider les suggestions une par une. Le statut passe à
   plupart des cas ; sinon régler Réglages → Appareil photo → Formats → « Le plus compatible ».
 - L'OCR fonctionne aussi sur les factures PDF.
 - Sans clé Anthropic, l'app fonctionne en saisie manuelle.
+
+## Multi-utilisateurs (v2)
+1. Exécuter `migration_v2_auth.sql` dans SQL Editor (base existante) — pour une
+   installation neuve, exécuter `schema.sql` puis la migration.
+2. Créer les comptes : **Authentication → Users → Add user** (email + mot de passe,
+   cocher « Auto Confirm User »). Pas d'auto-inscription : c'est toi qui crées les accès.
+3. Désactiver les inscriptions publiques : **Authentication → Sign In / Up →
+   décocher « Allow new users to sign up »**.
+4. Donner les droits compta : `insert into admins (email) values ('compta@...');`
+   Les admins voient les frais de tous les employés ; chaque employé ne voit que les siens
+   (contrôlé par la base elle-même via RLS, pas par l'app).
+
+## Export compta (ZIP)
+L'onglet 📊 attribue un **N° de pièce** (P001, P002…) à chaque frais exporté et
+produit une archive : `Smaug_Tresor_xxx.xlsx` + dossier `justificatifs/` avec les
+fichiers renommés `P001_2026-07-03_Fournisseur.jpg`. La compta croise l'Excel et
+les pièces par le numéro, sans dépendre des liens hypertexte.
