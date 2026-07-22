@@ -1,11 +1,13 @@
 # =============================================================
 # 🐉 Smaug — Notes de frais & rapprochement bancaire
-# Multi-utilisateurs (Supabase Auth + RLS) · Export compta ZIP
+# v3 : auth multi-utilisateurs · alertes doublons · modification
+#      de frais · dépôt centralisé des relevés bancaires + notifs
 # =============================================================
 import base64
 import io
 import json
 import re
+import unicodedata
 import uuid
 import zipfile
 from datetime import date, datetime
@@ -22,10 +24,10 @@ CATEGORIES = [
 ]
 MOYENS = ["CB perso", "CB pro", "Espèces", "Virement", "Autre"]
 STATUTS = ["A rapprocher", "Rapproché", "Remboursé"]
+EMAIL_DOMAIN = st.secrets.get("EMAIL_DOMAIN", "novawatt.com")
 
 
-# ---------- Client Supabase (par session, PAS de cache global :
-# chaque utilisateur doit avoir son propre client authentifié) ----------
+# ---------- Client Supabase (par session, PAS de cache global) ----------
 def get_client():
     if "sb" not in st.session_state:
         st.session_state["sb"] = create_client(
@@ -47,7 +49,6 @@ def page_login():
         if st.form_submit_button("Se connecter", type="primary", use_container_width=True):
             try:
                 res = sb.auth.sign_in_with_password({"email": email, "password": pwd})
-                # Propage le jeton utilisateur aux requêtes base de données
                 sb.postgrest.auth(res.session.access_token)
                 st.session_state["user"] = {"id": res.user.id, "email": res.user.email}
                 st.rerun()
@@ -61,8 +62,26 @@ if "user" not in st.session_state:
 
 USER = st.session_state["user"]
 
+
+# ---------- Rôles ----------
+def charger_roles() -> tuple[set, set]:
+    try:
+        admins = {r["email"] for r in sb.table("admins").select("email").execute().data}
+    except Exception:
+        admins = set()
+    try:
+        gest = {r["email"] for r in sb.table("gestionnaires").select("email").execute().data}
+    except Exception:
+        gest = set()
+    return admins, gest
+
+
+ADMINS, GESTIONNAIRES = charger_roles()
+EST_GESTIONNAIRE = USER["email"] in (ADMINS | GESTIONNAIRES)
+
 with st.sidebar:
-    st.markdown(f"👤 **{USER['email']}**")
+    role = " · 🏛️ gestionnaire" if EST_GESTIONNAIRE else ""
+    st.markdown(f"👤 **{USER['email']}**{role}")
     if st.button("Se déconnecter"):
         try:
             sb.auth.sign_out()
@@ -70,6 +89,28 @@ with st.sidebar:
             pass
         st.session_state.clear()
         st.rerun()
+
+
+# ---------- Email (optionnel : nécessite les secrets SMTP_*) ----------
+def envoyer_email(dest: str, sujet: str, corps: str) -> bool:
+    host = st.secrets.get("SMTP_HOST")
+    if not host:
+        return False
+    try:
+        import smtplib
+        from email.mime.text import MIMEText
+
+        msg = MIMEText(corps, "plain", "utf-8")
+        msg["Subject"] = sujet
+        msg["From"] = st.secrets.get("SMTP_FROM", st.secrets.get("SMTP_USER"))
+        msg["To"] = dest
+        with smtplib.SMTP(host, int(st.secrets.get("SMTP_PORT", 587))) as s:
+            s.starttls()
+            s.login(st.secrets["SMTP_USER"], st.secrets["SMTP_PASSWORD"])
+            s.send_message(msg)
+        return True
+    except Exception:
+        return False
 
 
 # ---------- OCR via API Claude (optionnel) ----------
@@ -120,7 +161,7 @@ def extraire_releve_pdf(file_bytes: bytes) -> pd.DataFrame | None:
     api_key = st.secrets.get("ANTHROPIC_API_KEY")
     if not api_key:
         st.error("Le parsing des relevés PDF nécessite la clé ANTHROPIC_API_KEY "
-                 "dans les secrets. Sinon, exporte ton relevé en CSV.")
+                 "dans les secrets. Sinon, utilise un relevé CSV.")
         return None
     try:
         import anthropic
@@ -162,7 +203,7 @@ def extraire_releve_pdf(file_bytes: bytes) -> pd.DataFrame | None:
         return None
 
 
-# ---------- Stockage & base ----------
+# ---------- Stockage & base : notes de frais ----------
 def upload_justificatif(file_bytes: bytes, filename: str, mime: str) -> str:
     ext = filename.split(".")[-1].lower() if "." in filename else "jpg"
     path = f"{date.today():%Y/%m}/{uuid.uuid4().hex[:12]}.{ext}"
@@ -177,7 +218,6 @@ def inserer_ndf(d: dict):
 
 
 def charger_ndf() -> pd.DataFrame:
-    """RLS filtre côté base : chacun ne voit que ses lignes (les admins voient tout)."""
     res = sb.table("notes_de_frais").select("*").order("date_facture", desc=True).execute()
     df = pd.DataFrame(res.data)
     if not df.empty:
@@ -195,6 +235,87 @@ def supprimer_ndf(row: pd.Series):
         except Exception:
             pass
     sb.table("notes_de_frais").delete().eq("id", row["id"]).execute()
+
+
+# ---------- Relevés bancaires déposés ----------
+def charger_releves(pour_moi: bool = True) -> pd.DataFrame:
+    try:
+        q = sb.table("releves_bancaires").select("*").order("created_at", desc=True)
+        if pour_moi:
+            q = q.eq("user_email", USER["email"])
+        return pd.DataFrame(q.execute().data)
+    except Exception:
+        return pd.DataFrame()
+
+
+def deposer_releve(file_bytes: bytes, filename: str, user_email: str, periode: str):
+    ext = filename.split(".")[-1].lower() if "." in filename else "pdf"
+    mime = "application/pdf" if ext == "pdf" else "text/csv"
+    path = f"{periode}/{uuid.uuid4().hex[:12]}.{ext}"
+    sb.storage.from_("releves").upload(path, file_bytes, {"content-type": mime})
+    sb.table("releves_bancaires").insert({
+        "uploaded_by": USER["email"],
+        "user_email": user_email,
+        "periode": periode,
+        "nom_fichier": filename,
+        "storage_path": path,
+        "statut": "Nouveau",
+    }).execute()
+    envoyer_email(
+        user_email,
+        f"Smaug 🐉 — relevé bancaire {periode} disponible",
+        f"Bonjour,\n\nUn relevé bancaire ({filename}, période {periode}) a été déposé "
+        f"pour toi dans Smaug par {USER['email']}.\n"
+        "Connecte-toi et va dans l'onglet Rapprochement pour le traiter.\n\n— Smaug",
+    )
+
+
+def deviner_email(filename: str) -> str:
+    """Devine prenom.nom@domaine depuis le nom de fichier."""
+    base = filename.rsplit(".", 1)[0].lower()
+    base = unicodedata.normalize("NFD", base).encode("ascii", "ignore").decode()
+    stop = {"releve", "releves", "compte", "bancaire", "banque", "cb", "pro", "perso",
+            "janvier", "fevrier", "mars", "avril", "mai", "juin", "juillet", "aout",
+            "septembre", "octobre", "novembre", "decembre"}
+    tokens = [t for t in re.findall(r"[a-z]{2,}", base) if t not in stop]
+    if len(tokens) >= 2:
+        return f"{tokens[0]}.{tokens[1]}@{EMAIL_DOMAIN}"
+    return ""
+
+
+# ---------- Alertes à l'enregistrement ----------
+def detecter_alertes(df: pd.DataFrame, d_fact: date, fourn: str, ttc: float) -> list[str]:
+    alertes = []
+    ecart_jours = abs((date.today() - d_fact).days)
+    if ecart_jours > 365:
+        alertes.append(
+            f"📅 **Date lointaine** : {d_fact:%d/%m/%Y} est à plus d'un an d'aujourd'hui "
+            f"({ecart_jours} jours) — vérifie l'année saisie."
+        )
+    if not df.empty:
+        def norm(s):
+            return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+        candidats = df[df["montant_ttc"].astype(float).round(2) == round(float(ttc), 2)]
+        for _, r in candidats.iterrows():
+            meme_fournisseur = norm(r["fournisseur"]) == norm(fourn)
+            date_proche = abs((pd.Timestamp(r["date_facture"]) - pd.Timestamp(d_fact)).days) <= 7
+            if meme_fournisseur or date_proche:
+                alertes.append(
+                    f"👯 **Doublon possible** : {r['fournisseur']} — "
+                    f"{float(r['montant_ttc']):.2f} € le "
+                    f"{pd.Timestamp(r['date_facture']):%d/%m/%Y} existe déjà dans la base."
+                )
+    return alertes
+
+
+def enregistrer_frais(entry: dict, file_bytes, filename, mime):
+    url = None
+    if file_bytes:
+        url = upload_justificatif(file_bytes, filename, mime)
+    inserer_ndf({**entry, "url_justificatif": url, "nom_fichier": filename})
+    st.session_state.pop("ocr_result", None)
+    st.session_state.pop("ocr_file_key", None)
 
 
 # ---------- Export Excel ----------
@@ -295,7 +416,6 @@ def generer_excel(df: pd.DataFrame) -> bytes:
     return buf.getvalue()
 
 
-# ---------- Export ZIP compta (Excel + justificatifs numérotés) ----------
 def generer_zip_compta(df: pd.DataFrame, excel_bytes: bytes) -> bytes:
     buf = io.BytesIO()
     horodatage = f"{datetime.now():%Y%m%d}"
@@ -349,9 +469,19 @@ def rapprocher(df_ndf: pd.DataFrame, df_releve: pd.DataFrame,
 st.title("🐉 Smaug")
 st.caption("Notes de frais & rapprochement bancaire — pas une pièce ne manque au trésor.")
 
-tab_add, tab_liste, tab_rappro, tab_export = st.tabs(
-    ["➕ Ajouter", "📋 Mes frais", "🏦 Rapprochement", "📊 Export compta"]
-)
+# Bannière : relevés en attente pour l'utilisateur connecté
+mes_releves = charger_releves(pour_moi=True)
+nb_nouveaux = 0 if mes_releves.empty else int((mes_releves["statut"] == "Nouveau").sum())
+if nb_nouveaux:
+    st.info(f"📄 **{nb_nouveaux} relevé(s) bancaire(s)** ont été déposés pour toi — "
+            "retrouve-les dans l'onglet 🏦 Rapprochement.")
+
+labels = ["➕ Ajouter", "📋 Mes frais", "🏦 Rapprochement", "📊 Export compta"]
+if EST_GESTIONNAIRE:
+    labels.append("🏛️ Relevés (gestion)")
+tabs = st.tabs(labels)
+tab_add, tab_liste, tab_rappro, tab_export = tabs[0], tabs[1], tabs[2], tabs[3]
+tab_gestion = tabs[4] if EST_GESTIONNAIRE else None
 
 # ---------- Onglet Ajouter ----------
 with tab_add:
@@ -400,26 +530,47 @@ with tab_add:
                               value=float(ocr.get("montant_ttc") or 0))
         tva = c5.number_input("TVA (€)", min_value=0.0, step=0.01,
                               value=float(ocr.get("montant_tva") or 0))
-        moyen = c6.selectbox("Moyen de paiement", MOYENS)
+        moyen = c6.selectbox("Moyen de paiement", MOYENS, index=MOYENS.index("CB pro"))
         desc = st.text_input("Description", value=ocr.get("description") or "")
 
-        if st.form_submit_button("💾 Enregistrer", use_container_width=True, type="primary"):
-            if not fourn or ttc <= 0:
-                st.error("Fournisseur et montant TTC obligatoires.")
+        submitted = st.form_submit_button("💾 Enregistrer", use_container_width=True,
+                                          type="primary")
+
+    if submitted:
+        if not fourn or ttc <= 0:
+            st.error("Fournisseur et montant TTC obligatoires.")
+        else:
+            entry = {
+                "date_facture": str(d_fact), "fournisseur": fourn,
+                "description": desc, "categorie": cat,
+                "montant_ttc": ttc, "montant_tva": tva,
+                "moyen_paiement": moyen,
+            }
+            alertes = detecter_alertes(charger_ndf(), d_fact, fourn, ttc)
+            if alertes:
+                st.session_state["pending_entry"] = entry
+                st.session_state["pending_alertes"] = alertes
             else:
-                url = None
-                if file_bytes:
-                    url = upload_justificatif(file_bytes, filename, mime)
-                inserer_ndf({
-                    "date_facture": str(d_fact), "fournisseur": fourn,
-                    "description": desc, "categorie": cat,
-                    "montant_ttc": ttc, "montant_tva": tva,
-                    "moyen_paiement": moyen,
-                    "url_justificatif": url, "nom_fichier": filename,
-                })
-                st.session_state.pop("ocr_result", None)
-                st.session_state.pop("ocr_file_key", None)
+                enregistrer_frais(entry, file_bytes, filename, mime)
                 st.success(f"✅ {fourn} — {ttc:.2f} € enregistré.")
+
+    # Alertes en attente de confirmation
+    if st.session_state.get("pending_entry"):
+        p = st.session_state["pending_entry"]
+        st.warning(f"⚠️ Vérification avant d'enregistrer **{p['fournisseur']} — "
+                   f"{p['montant_ttc']:.2f} € du {p['date_facture']}** :")
+        for a in st.session_state["pending_alertes"]:
+            st.warning(a)
+        c_ok, c_ko = st.columns(2)
+        if c_ok.button("✅ Enregistrer quand même", type="primary", use_container_width=True):
+            enregistrer_frais(p, file_bytes, filename, mime)
+            st.session_state.pop("pending_entry", None)
+            st.session_state.pop("pending_alertes", None)
+            st.success(f"✅ {p['fournisseur']} — {p['montant_ttc']:.2f} € enregistré.")
+        if c_ko.button("❌ Annuler", use_container_width=True):
+            st.session_state.pop("pending_entry", None)
+            st.session_state.pop("pending_alertes", None)
+            st.rerun()
 
 # ---------- Onglet Liste ----------
 with tab_liste:
@@ -464,13 +615,57 @@ with tab_liste:
             },
         )
 
+        def libelle(r):
+            return (f"{r['date_facture']:%d/%m/%Y} — {r['fournisseur']} — "
+                    f"{r['montant_ttc']:.2f} €")
+
+        with st.expander("✏️ Modifier un frais"):
+            options_mod = {libelle(r): r for _, r in m.iterrows()}
+            if options_mod:
+                choix_mod = st.selectbox("Frais à modifier", list(options_mod.keys()),
+                                         key="sel_mod")
+                r = options_mod[choix_mod]
+                with st.form(f"form_mod_{r['id']}"):
+                    c1, c2, c3 = st.columns(3)
+                    e_date = c1.date_input("Date de la facture",
+                                           value=pd.to_datetime(r["date_facture"]).date())
+                    e_fourn = c2.text_input("Fournisseur", value=r["fournisseur"] or "")
+                    e_cat = c3.selectbox(
+                        "Catégorie", CATEGORIES,
+                        index=CATEGORIES.index(r["categorie"]) if r["categorie"] in CATEGORIES
+                        else len(CATEGORIES) - 1,
+                    )
+                    c4, c5, c6 = st.columns(3)
+                    e_ttc = c4.number_input("Montant TTC (€)", min_value=0.0, step=0.01,
+                                            value=float(r["montant_ttc"] or 0))
+                    e_tva = c5.number_input("TVA (€)", min_value=0.0, step=0.01,
+                                            value=float(r["montant_tva"] or 0))
+                    e_moyen = c6.selectbox(
+                        "Moyen de paiement", MOYENS,
+                        index=MOYENS.index(r["moyen_paiement"]) if r["moyen_paiement"] in MOYENS
+                        else MOYENS.index("CB pro"),
+                    )
+                    c7, c8 = st.columns(2)
+                    e_desc = c7.text_input("Description", value=r["description"] or "")
+                    e_statut = c8.selectbox(
+                        "Statut", STATUTS,
+                        index=STATUTS.index(r["statut"]) if r["statut"] in STATUTS else 0,
+                    )
+                    if st.form_submit_button("💾 Mettre à jour", type="primary",
+                                             use_container_width=True):
+                        sb.table("notes_de_frais").update({
+                            "date_facture": str(e_date), "fournisseur": e_fourn,
+                            "description": e_desc, "categorie": e_cat,
+                            "montant_ttc": e_ttc, "montant_tva": e_tva,
+                            "moyen_paiement": e_moyen, "statut": e_statut,
+                        }).eq("id", r["id"]).execute()
+                        st.success("✅ Frais mis à jour.")
+                        st.rerun()
+
         with st.expander("🗑️ Supprimer un frais"):
-            options = {
-                f"{r['date_facture']:%d/%m/%Y} — {r['fournisseur']} — {r['montant_ttc']:.2f} €": r
-                for _, r in m.iterrows()
-            }
+            options = {libelle(r): r for _, r in m.iterrows()}
             if options:
-                choix = st.selectbox("Frais à supprimer", list(options.keys()))
+                choix = st.selectbox("Frais à supprimer", list(options.keys()), key="sel_del")
                 confirme = st.checkbox("Je confirme la suppression (ligne + justificatif) — irréversible")
                 if st.button("Supprimer définitivement", type="secondary", disabled=not confirme):
                     supprimer_ndf(options[choix])
@@ -480,17 +675,45 @@ with tab_liste:
 # ---------- Onglet Rapprochement ----------
 with tab_rappro:
     st.markdown(
-        "Importe ton **relevé de compte en PDF ou CSV**. "
+        "Choisis un **relevé déposé pour toi** ou importe le tien (**PDF ou CSV**). "
         "Le matching se fait sur **montant exact** et **date ± N jours**."
     )
-    up_rel = st.file_uploader("Relevé bancaire (PDF ou CSV)", type=["pdf", "csv"], key="releve")
+
+    data_bytes, data_name = None, None
+    releve_sel = None
+
+    sources = ["📁 Upload manuel"]
+    if not mes_releves.empty:
+        sources.insert(0, f"📥 Relevés déposés pour moi ({len(mes_releves)})")
+    src = st.radio("Source", sources, horizontal=True, label_visibility="collapsed")
+
+    if src.startswith("📥"):
+        opts = {
+            f"{r['periode']} — {r['nom_fichier']} — {r['statut']}": r
+            for _, r in mes_releves.iterrows()
+        }
+        choix_rel = st.selectbox("Relevé", list(opts.keys()))
+        releve_sel = opts[choix_rel]
+        try:
+            data_bytes = sb.storage.from_("releves").download(releve_sel["storage_path"])
+            data_name = releve_sel["nom_fichier"]
+            if releve_sel["statut"] == "Nouveau":
+                sb.table("releves_bancaires").update({"statut": "Vu"}) \
+                    .eq("id", releve_sel["id"]).execute()
+        except Exception as e:
+            st.error(f"Impossible de télécharger ce relevé : {e}")
+    else:
+        up_rel = st.file_uploader("Relevé bancaire (PDF ou CSV)", type=["pdf", "csv"],
+                                  key="releve_manuel")
+        if up_rel:
+            data_bytes, data_name = up_rel.getvalue(), up_rel.name
 
     rel = None
-    if up_rel and up_rel.name.lower().endswith(".pdf"):
-        cache_key = f"releve_pdf_{up_rel.name}_{up_rel.size}"
+    if data_bytes and data_name.lower().endswith(".pdf"):
+        cache_key = f"releve_pdf_{data_name}_{len(data_bytes)}"
         if cache_key not in st.session_state:
             with st.spinner("Lecture du relevé PDF…"):
-                st.session_state[cache_key] = extraire_releve_pdf(up_rel.getvalue())
+                st.session_state[cache_key] = extraire_releve_pdf(data_bytes)
         rel = st.session_state[cache_key]
         if rel is not None:
             st.success(f"{len(rel)} opérations au débit extraites "
@@ -503,12 +726,11 @@ with tab_rappro:
             if st.button("🔍 Lancer le rapprochement", type="primary"):
                 st.session_state["suggestions"] = rapprocher(charger_ndf(), rel, tol)
 
-    elif up_rel:
+    elif data_bytes:
         try:
-            df_rel = pd.read_csv(up_rel, sep=None, engine="python", decimal=",")
+            df_rel = pd.read_csv(io.BytesIO(data_bytes), sep=None, engine="python", decimal=",")
         except Exception:
-            up_rel.seek(0)
-            df_rel = pd.read_csv(up_rel)
+            df_rel = pd.read_csv(io.BytesIO(data_bytes))
         st.dataframe(df_rel.head(), use_container_width=True)
 
         c1, c2, c3 = st.columns(3)
@@ -545,6 +767,25 @@ with tab_rappro:
             ]
             st.rerun()
 
+    # Clôture d'un relevé déposé → notifie le gestionnaire qui l'a déposé
+    if releve_sel is not None and releve_sel["statut"] != "Rapproché":
+        st.divider()
+        if st.button("🏁 Clore le rapprochement de ce relevé "
+                     "(préviens le gestionnaire)", use_container_width=True):
+            sb.table("releves_bancaires").update({
+                "statut": "Rapproché",
+                "date_rapprochement": datetime.now().isoformat(),
+            }).eq("id", releve_sel["id"]).execute()
+            envoi = envoyer_email(
+                releve_sel["uploaded_by"],
+                f"Smaug 🐉 — rapprochement terminé ({releve_sel['periode']})",
+                f"Bonjour,\n\n{USER['email']} a terminé le rapprochement du relevé "
+                f"{releve_sel['nom_fichier']} (période {releve_sel['periode']}).\n\n— Smaug",
+            )
+            st.success("Relevé clos ✔️" + (" — email envoyé au gestionnaire."
+                                           if envoi else " — statut visible côté gestion."))
+            st.rerun()
+
 # ---------- Onglet Export ----------
 with tab_export:
     df = charger_ndf()
@@ -556,7 +797,6 @@ with tab_export:
         exp = df[pd.to_datetime(df["date_facture"]).dt.strftime("%Y-%m").isin(sel)].copy()
 
         if not exp.empty:
-            # Numérotation des pièces : ordre chronologique, stable dans l'Excel ET le ZIP
             exp = exp.sort_values(["date_facture", "created_at"]).reset_index(drop=True)
             exp["num_piece"] = [f"P{i + 1:03d}" for i in range(len(exp))]
 
@@ -583,3 +823,56 @@ with tab_export:
                     mime="application/zip",
                     type="primary", use_container_width=True,
                 )
+
+# ---------- Onglet Gestion des relevés (gestionnaires uniquement) ----------
+if tab_gestion is not None:
+    with tab_gestion:
+        st.markdown(
+            "Dépose ici les **relevés bancaires des collaborateurs**. "
+            "L'email est deviné depuis le nom du fichier "
+            f"(`prenom nom xxx.pdf` → `prenom.nom@{EMAIL_DOMAIN}`) — vérifie-le avant dépôt. "
+            "Le collaborateur voit une alerte à sa prochaine connexion"
+            + (" et reçoit un email." if st.secrets.get("SMTP_HOST") else
+               " (email non configuré : ajouter les secrets SMTP_* pour l'activer).")
+        )
+        fichiers = st.file_uploader("Relevés (PDF ou CSV)", type=["pdf", "csv"],
+                                    accept_multiple_files=True, key="rel_gestion")
+        for i, f in enumerate(fichiers or []):
+            deja = st.session_state.get(f"depose_{f.name}_{f.size}")
+            c1, c2, c3, c4 = st.columns([3, 3, 2, 2])
+            c1.write(f"📄 {f.name}")
+            email_dest = c2.text_input("Email collaborateur", value=deviner_email(f.name),
+                                       key=f"email_{i}", label_visibility="collapsed",
+                                       placeholder=f"prenom.nom@{EMAIL_DOMAIN}")
+            periode = c3.text_input("Période", value=f"{date.today():%Y-%m}",
+                                    key=f"per_{i}", label_visibility="collapsed")
+            if c4.button("✅ Déposé" if deja else "📤 Déposer", key=f"dep_{i}",
+                         disabled=bool(deja), use_container_width=True):
+                if not re.match(r"^[a-z0-9.\-_]+@[a-z0-9.\-]+$", email_dest.strip().lower()):
+                    st.error(f"Email invalide pour {f.name}.")
+                else:
+                    deposer_releve(f.getvalue(), f.name, email_dest.strip().lower(), periode)
+                    st.session_state[f"depose_{f.name}_{f.size}"] = True
+                    st.rerun()
+
+        st.divider()
+        st.subheader("Suivi des relevés déposés")
+        tous = charger_releves(pour_moi=False)
+        if tous.empty:
+            st.info("Aucun relevé déposé pour le moment.")
+        else:
+            aff = tous[["created_at", "periode", "user_email", "nom_fichier",
+                        "statut", "uploaded_by", "date_rapprochement"]].copy()
+            aff["created_at"] = pd.to_datetime(aff["created_at"]).dt.strftime("%d/%m/%Y")
+            st.dataframe(
+                aff, use_container_width=True, hide_index=True,
+                column_config={
+                    "created_at": "Déposé le", "periode": "Période",
+                    "user_email": "Collaborateur", "nom_fichier": "Fichier",
+                    "statut": "Statut", "uploaded_by": "Déposé par",
+                    "date_rapprochement": "Rapproché le",
+                },
+            )
+            en_attente = int((tous["statut"] != "Rapproché").sum())
+            st.caption(f"⏳ {en_attente} relevé(s) en attente de rapprochement · "
+                       f"✅ {len(tous) - en_attente} rapproché(s)")

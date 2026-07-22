@@ -67,3 +67,27 @@ L'onglet 📊 attribue un **N° de pièce** (P001, P002…) à chaque frais expo
 produit une archive : `Smaug_Tresor_xxx.xlsx` + dossier `justificatifs/` avec les
 fichiers renommés `P001_2026-07-03_Fournisseur.jpg`. La compta croise l'Excel et
 les pièces par le numéro, sans dépendre des liens hypertexte.
+
+## v3 — Dépôt centralisé des relevés bancaires
+1. Exécuter `migration_v3_releves.sql` dans SQL Editor.
+2. Désigner les gestionnaires : `insert into gestionnaires (email) values ('compta@novawatt.com');`
+   (les admins ont automatiquement accès à l'onglet 🏛️ Relevés).
+3. Workflow : le gestionnaire dépose les relevés PDF/CSV (email du collaborateur deviné
+   depuis le nom du fichier `prenom nom xxx.pdf` → `prenom.nom@novawatt.com`, modifiable).
+   Le collaborateur voit une bannière à sa connexion, sélectionne le relevé dans l'onglet
+   Rapprochement (plus besoin d'upload), traite les suggestions puis clôt le relevé —
+   ce qui notifie le gestionnaire (statut dans le suivi + email si configuré).
+
+## Email (optionnel)
+Ajouter dans les secrets Streamlit pour activer les notifications par email
+(dépôt de relevé → collaborateur ; clôture de rapprochement → gestionnaire) :
+```toml
+SMTP_HOST = "smtp.office365.com"   # ou smtp.gmail.com…
+SMTP_PORT = 587
+SMTP_USER = "smaug@novawatt.com"
+SMTP_PASSWORD = "..."              # mot de passe d'application
+SMTP_FROM = "smaug@novawatt.com"
+EMAIL_DOMAIN = "novawatt.com"      # domaine pour deviner prenom.nom@…
+```
+Sans ces secrets, l'app fonctionne : les notifications restent visibles dans l'interface
+(bannière côté collaborateur, tableau de suivi côté gestionnaire).
