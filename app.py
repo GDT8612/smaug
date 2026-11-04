@@ -459,8 +459,16 @@ def rapprocher(df_ndf: pd.DataFrame, df_releve: pd.DataFrame,
                       & (ecart_mnt <= tol_montant + 0.005)
                       & (ecart_j <= tol_jours)]
         if cand.empty:
-            sans_ligne.append({"Date": d.strftime("%d/%m/%Y"), "Fournisseur": ndf["fournisseur"],
-                               "Montant TTC": ttc, "Moyen": ndf.get("moyen_paiement")})
+            ligne = {"Date": d.strftime("%d/%m/%Y"), "Fournisseur": ndf["fournisseur"],
+                     "Montant TTC": ttc, "Moyen": ndf.get("moyen_paiement")}
+            # Diagnostic : ligne du relevé la plus proche en montant
+            if not releve.empty:
+                p = releve.loc[ecart_mnt.idxmin()]
+                ligne["Plus proche au relevé"] = (f"{p['libelle'][:40]} — {p['montant']:.2f} € "
+                                                  f"le {p['date']:%d/%m/%Y}")
+                ligne["Écart montant (€)"] = round(float(p["montant"]) - ttc, 2)
+                ligne["Écart date (j)"] = int((p["date"] - d).days)
+            sans_ligne.append(ligne)
             continue
         # meilleur candidat : montant le plus proche, puis date la plus proche
         score = ecart_mnt[cand.index] * 1000 + ecart_j[cand.index]
@@ -783,11 +791,24 @@ with tab_rappro:
     if rel is not None:
         df_all = charger_ndf()
         # Un relevé appartient à UNE personne : on ne rapproche que ses frais
-        proprio = releve_sel["user_email"] if releve_sel is not None else USER["email"]
+        proprio = (releve_sel["user_email"] if releve_sel is not None
+                   else USER["email"]).strip().lower()
         if not df_all.empty and "user_email" in df_all:
-            df_cible = df_all[df_all["user_email"] == proprio]
+            emails = df_all["user_email"].fillna("").str.strip().str.lower()
+            garder = emails == proprio
+            # Frais saisis avant la v2 (sans email) : rattachés à l'utilisateur connecté
+            if proprio == USER["email"].lower():
+                sans_email = emails == ""
+                if "user_id" in df_all:
+                    sans_email &= df_all["user_id"].isna() | (df_all["user_id"] == USER["id"])
+                garder |= sans_email
+            df_cible = df_all[garder]
         else:
             df_cible = df_all
+
+        nb_a_rappro = int((df_cible["statut"] == "A rapprocher").sum()) if not df_cible.empty else 0
+        st.caption(f"Frais de **{proprio}** au statut « A rapprocher » : **{nb_a_rappro}** "
+                   f"(sur {len(df_cible)} frais de ce collaborateur).")
 
         c1, c2 = st.columns(2)
         tol = c1.slider("Tolérance sur la date (jours)", 0, 15, 5)
@@ -837,7 +858,8 @@ with tab_rappro:
 
         if res["sans_ligne"]:
             with st.expander(f"🧾 Frais sans ligne bancaire ({len(res['sans_ligne'])}) — "
-                             "payés autrement (CB perso, espèces) ou sur une autre période ?"):
+                             "payés autrement (CB perso, espèces) ou sur une autre période ?",
+                             expanded=not res["suggestions"]):
                 st.dataframe(pd.DataFrame(res["sans_ligne"]),
                              use_container_width=True, hide_index=True)
         if not res["orphelines"].empty:
