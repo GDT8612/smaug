@@ -170,7 +170,7 @@ def extraire_releve_pdf(file_bytes: bytes) -> pd.DataFrame | None:
         b64 = base64.standard_b64encode(file_bytes).decode()
         msg = client.messages.create(
             model="claude-sonnet-4-6",
-            max_tokens=8000,
+            max_tokens=16000,
             messages=[{
                 "role": "user",
                 "content": [
@@ -439,28 +439,56 @@ def generer_zip_compta(df: pd.DataFrame, excel_bytes: bytes) -> bytes:
 
 # ---------- Rapprochement automatique ----------
 def rapprocher(df_ndf: pd.DataFrame, df_releve: pd.DataFrame,
-               tol_jours: int = 5) -> list[dict]:
-    suggestions = []
-    releve = df_releve.copy()
+               tol_jours: int = 5, tol_montant: float = 0.0) -> dict:
+    """Matching NDF ↔ lignes de relevé.
+    Retourne suggestions + frais sans ligne bancaire + lignes bancaires sans frais."""
+    releve = df_releve.reset_index(drop=True).copy()
+    releve["date"] = pd.to_datetime(releve["date"], errors="coerce")
+    releve["montant"] = pd.to_numeric(releve["montant"], errors="coerce")
+    releve = releve.dropna(subset=["date", "montant"])
     releve["_utilise"] = False
-    for _, ndf in df_ndf[df_ndf["statut"] == "A rapprocher"].iterrows():
-        cand = releve[
-            (~releve["_utilise"])
-            & (releve["montant"].round(2) == round(float(ndf["montant_ttc"]), 2))
-            & (abs((releve["date"] - pd.Timestamp(ndf["date_facture"])).dt.days) <= tol_jours)
-        ]
-        if not cand.empty:
-            best = cand.iloc[(cand["date"] - pd.Timestamp(ndf["date_facture"])).abs().argsort().iloc[0]]
-            releve.loc[best.name, "_utilise"] = True
-            suggestions.append({
-                "id": ndf["id"],
-                "fournisseur": ndf["fournisseur"],
-                "montant": float(ndf["montant_ttc"]),
-                "date_facture": ndf["date_facture"],
-                "ref_releve": str(best.get("libelle", "")),
-                "date_releve": best["date"].date(),
-            })
-    return suggestions
+
+    a_traiter = df_ndf[df_ndf["statut"] == "A rapprocher"] if not df_ndf.empty else df_ndf
+    suggestions, sans_ligne = [], []
+    for _, ndf in a_traiter.iterrows():
+        ttc = round(float(ndf["montant_ttc"]), 2)
+        d = pd.Timestamp(ndf["date_facture"])
+        ecart_mnt = (releve["montant"].round(2) - ttc).abs()
+        ecart_j = (releve["date"] - d).dt.days.abs()
+        cand = releve[(~releve["_utilise"])
+                      & (ecart_mnt <= tol_montant + 0.005)
+                      & (ecart_j <= tol_jours)]
+        if cand.empty:
+            sans_ligne.append({"Date": d.strftime("%d/%m/%Y"), "Fournisseur": ndf["fournisseur"],
+                               "Montant TTC": ttc, "Moyen": ndf.get("moyen_paiement")})
+            continue
+        # meilleur candidat : montant le plus proche, puis date la plus proche
+        score = ecart_mnt[cand.index] * 1000 + ecart_j[cand.index]
+        best = releve.loc[score.idxmin()]
+        releve.loc[best.name, "_utilise"] = True
+        suggestions.append({
+            "id": ndf["id"],
+            "fournisseur": ndf["fournisseur"],
+            "montant": ttc,
+            "montant_releve": float(best["montant"]),
+            "date_facture": ndf["date_facture"],
+            "ref_releve": str(best.get("libelle", "")),
+            "date_releve": best["date"].date(),
+        })
+    orphelines = releve[~releve["_utilise"]][["date", "libelle", "montant"]].copy()
+    orphelines["date"] = orphelines["date"].dt.strftime("%d/%m/%Y")
+    return {"suggestions": suggestions, "sans_ligne": sans_ligne,
+            "orphelines": orphelines.rename(columns={"date": "Date", "libelle": "Libellé",
+                                                      "montant": "Montant"}),
+            "nb_ndf": len(a_traiter), "nb_lignes": len(releve)}
+
+
+def valider_suggestion(s: dict):
+    sb.table("notes_de_frais").update({
+        "statut": "Rapproché",
+        "ref_releve": s["ref_releve"],
+        "date_releve": str(s["date_releve"]),
+    }).eq("id", s["id"]).execute()
 
 
 # =============================================================
@@ -694,20 +722,31 @@ with tab_rappro:
         }
         choix_rel = st.selectbox("Relevé", list(opts.keys()))
         releve_sel = opts[choix_rel]
-        try:
-            data_bytes = sb.storage.from_("releves").download(releve_sel["storage_path"])
-            data_name = releve_sel["nom_fichier"]
-            if releve_sel["statut"] == "Nouveau":
-                sb.table("releves_bancaires").update({"statut": "Vu"}) \
-                    .eq("id", releve_sel["id"]).execute()
-        except Exception as e:
-            st.error(f"Impossible de télécharger ce relevé : {e}")
+        dl_key = f"dl_{releve_sel['id']}"
+        if dl_key not in st.session_state:   # téléchargé une seule fois par session
+            try:
+                st.session_state[dl_key] = sb.storage.from_("releves").download(
+                    releve_sel["storage_path"])
+                if releve_sel["statut"] == "Nouveau":
+                    sb.table("releves_bancaires").update({"statut": "Vu"}) \
+                        .eq("id", releve_sel["id"]).execute()
+            except Exception as e:
+                st.error(f"Impossible de télécharger ce relevé : {e}")
+        data_bytes = st.session_state.get(dl_key)
+        data_name = releve_sel["nom_fichier"]
     else:
         up_rel = st.file_uploader("Relevé bancaire (PDF ou CSV)", type=["pdf", "csv"],
                                   key="releve_manuel")
         if up_rel:
             data_bytes, data_name = up_rel.getvalue(), up_rel.name
 
+    # Changer de relevé efface les résultats du précédent
+    releve_courant = f"{data_name}_{len(data_bytes)}" if data_bytes else None
+    if st.session_state.get("rappro_releve") != releve_courant:
+        st.session_state.pop("rappro", None)
+        st.session_state["rappro_releve"] = releve_courant
+
+    # --- Construction du DataFrame relevé (PDF ou CSV) ---
     rel = None
     if data_bytes and data_name.lower().endswith(".pdf"):
         cache_key = f"releve_pdf_{data_name}_{len(data_bytes)}"
@@ -716,56 +755,97 @@ with tab_rappro:
                 st.session_state[cache_key] = extraire_releve_pdf(data_bytes)
         rel = st.session_state[cache_key]
         if rel is not None:
-            st.success(f"{len(rel)} opérations au débit extraites "
-                       f"({rel['montant'].sum():,.2f} €). Vérifie l'aperçu :")
-            st.dataframe(
-                rel.assign(date=rel["date"].dt.strftime("%d/%m/%Y")).head(50),
-                use_container_width=True, hide_index=True,
-            )
-            tol = st.slider("Tolérance sur la date (jours)", 0, 15, 5)
-            if st.button("🔍 Lancer le rapprochement", type="primary"):
-                st.session_state["suggestions"] = rapprocher(charger_ndf(), rel, tol)
-
+            with st.expander(f"📄 {len(rel)} opérations au débit extraites "
+                             f"({rel['montant'].sum():,.2f} €) — vérifier la lecture"):
+                st.dataframe(rel.assign(date=rel["date"].dt.strftime("%d/%m/%Y")),
+                             use_container_width=True, hide_index=True)
     elif data_bytes:
         try:
             df_rel = pd.read_csv(io.BytesIO(data_bytes), sep=None, engine="python", decimal=",")
         except Exception:
             df_rel = pd.read_csv(io.BytesIO(data_bytes))
         st.dataframe(df_rel.head(), use_container_width=True)
-
         c1, c2, c3 = st.columns(3)
         col_date = c1.selectbox("Colonne date", df_rel.columns)
         col_lib = c2.selectbox("Colonne libellé", df_rel.columns)
         col_mnt = c3.selectbox("Colonne montant", df_rel.columns)
-        tol = st.slider("Tolérance sur la date (jours)", 0, 15, 5)
+        mnt = pd.to_numeric(
+            df_rel[col_mnt].astype(str).str.replace(" ", "").str.replace(" ", "")
+            .str.replace(",", "."), errors="coerce")
+        rel = pd.DataFrame({
+            "date": pd.to_datetime(df_rel[col_date], dayfirst=True, errors="coerce"),
+            "libelle": df_rel[col_lib].astype(str),
+            # débits seulement : montants négatifs si le relevé est signé
+            "montant": (mnt[mnt < 0].abs() if (mnt < 0).any() else mnt.abs()),
+        }).dropna(subset=["date", "montant"])
 
-        if st.button("🔍 Lancer le rapprochement", type="primary"):
-            rel = pd.DataFrame({
-                "date": pd.to_datetime(df_rel[col_date], dayfirst=True, errors="coerce"),
-                "libelle": df_rel[col_lib].astype(str),
-                "montant": pd.to_numeric(
-                    df_rel[col_mnt].astype(str).str.replace(",", ".").str.replace(" ", ""),
-                    errors="coerce",
-                ).abs(),
-            }).dropna(subset=["date", "montant"])
-            st.session_state["suggestions"] = rapprocher(charger_ndf(), rel, tol)
+    # --- Paramètres + lancement ---
+    if rel is not None:
+        df_all = charger_ndf()
+        # Un relevé appartient à UNE personne : on ne rapproche que ses frais
+        proprio = releve_sel["user_email"] if releve_sel is not None else USER["email"]
+        if not df_all.empty and "user_email" in df_all:
+            df_cible = df_all[df_all["user_email"] == proprio]
+        else:
+            df_cible = df_all
 
-    for s in st.session_state.get("suggestions", []):
-        c1, c2 = st.columns([4, 1])
-        c1.write(
-            f"**{s['fournisseur']}** — {s['montant']:.2f} € du {s['date_facture']:%d/%m/%Y} "
-            f"↔ relevé « {s['ref_releve'][:60]} » du {s['date_releve']:%d/%m/%Y}"
-        )
-        if c2.button("✅ Valider", key=f"val_{s['id']}"):
-            sb.table("notes_de_frais").update({
-                "statut": "Rapproché",
-                "ref_releve": s["ref_releve"],
-                "date_releve": str(s["date_releve"]),
-            }).eq("id", s["id"]).execute()
-            st.session_state["suggestions"] = [
-                x for x in st.session_state["suggestions"] if x["id"] != s["id"]
-            ]
-            st.rerun()
+        c1, c2 = st.columns(2)
+        tol = c1.slider("Tolérance sur la date (jours)", 0, 15, 5)
+        tol_mnt = c2.number_input("Tolérance sur le montant (€)", 0.0, 50.0, 0.0, 0.5,
+                                  help="Utile pour les paiements en devise avec frais bancaires.")
+        if st.button("🔍 Lancer le rapprochement", type="primary", use_container_width=True):
+            st.session_state["rappro"] = rapprocher(df_cible, rel, tol, tol_mnt)
+
+    # --- Résultats ---
+    res = st.session_state.get("rappro")
+    if res:
+        st.divider()
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Correspondances proposées", len(res["suggestions"]))
+        m2.metric("Frais sans ligne bancaire", len(res["sans_ligne"]),
+                  help=f"sur {res['nb_ndf']} frais « à rapprocher »")
+        m3.metric("Lignes bancaires sans justificatif", len(res["orphelines"]),
+                  help=f"sur {res['nb_lignes']} lignes du relevé")
+
+        if res["nb_ndf"] == 0:
+            st.info("Aucun frais au statut « A rapprocher » pour ce collaborateur — "
+                    "rien à apparier. Saisis d'abord les frais du mois.")
+        elif not res["suggestions"]:
+            st.warning("Aucune correspondance trouvée. Vérifie que les dates du relevé "
+                       "ont été bien lues, ou élargis les tolérances.")
+
+        if res["suggestions"]:
+            st.subheader("✅ Correspondances proposées")
+            if st.button(f"Tout valider ({len(res['suggestions'])})", type="primary"):
+                for s in res["suggestions"]:
+                    valider_suggestion(s)
+                res["suggestions"] = []
+                st.rerun()
+            for s in list(res["suggestions"]):
+                c1, c2 = st.columns([5, 1])
+                ecart = (f" · écart {s['montant_releve'] - s['montant']:+.2f} €"
+                         if abs(s["montant_releve"] - s["montant"]) > 0.005 else "")
+                c1.write(
+                    f"**{s['fournisseur']}** — {s['montant']:.2f} € du "
+                    f"{pd.Timestamp(s['date_facture']):%d/%m/%Y} ↔ « {s['ref_releve'][:55]} » "
+                    f"du {s['date_releve']:%d/%m/%Y}{ecart}"
+                )
+                if c2.button("Valider", key=f"val_{s['id']}"):
+                    valider_suggestion(s)
+                    res["suggestions"] = [x for x in res["suggestions"] if x["id"] != s["id"]]
+                    st.rerun()
+
+        if res["sans_ligne"]:
+            with st.expander(f"🧾 Frais sans ligne bancaire ({len(res['sans_ligne'])}) — "
+                             "payés autrement (CB perso, espèces) ou sur une autre période ?"):
+                st.dataframe(pd.DataFrame(res["sans_ligne"]),
+                             use_container_width=True, hide_index=True)
+        if not res["orphelines"].empty:
+            with st.expander(f"🐉 Lignes bancaires sans justificatif "
+                             f"({len(res['orphelines'])}) — pièces manquantes au trésor"):
+                st.dataframe(res["orphelines"], use_container_width=True, hide_index=True,
+                             column_config={"Montant": st.column_config.NumberColumn(
+                                 format="%.2f €")})
 
     # Clôture d'un relevé déposé → notifie le gestionnaire qui l'a déposé
     if releve_sel is not None and releve_sel["statut"] != "Rapproché":
