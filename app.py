@@ -342,6 +342,7 @@ def generer_excel(df: pd.DataFrame) -> bytes:
         ("Réf. relevé", "ref_releve", 22),
         ("Date relevé", "date_releve", 13),
         ("Écart (j)", "_ecart", 9),
+        ("Commentaire", "commentaire", 32),
         ("Justificatif", "url_justificatif", 12),
     ]
     keys = [k for _, k, _ in cols]
@@ -447,6 +448,36 @@ def rapprocher(df_ndf: pd.DataFrame, df_releve: pd.DataFrame,
     releve["montant"] = pd.to_numeric(releve["montant"], errors="coerce")
     releve = releve.dropna(subset=["date", "montant"])
     releve["_utilise"] = False
+    releve["_deja"] = False
+
+    # Lignes déjà lettrées lors d'un rapprochement précédent : on les retire
+    # (ni candidates, ni « orphelines »). Clé : date relevé + libellé, ou date + montant.
+    if not df_ndf.empty and "date_releve" in df_ndf:
+        deja = df_ndf[df_ndf["statut"].isin(["Rapproché", "Remboursé"])
+                      & df_ndf["date_releve"].notna()]
+        norm = lambda s: re.sub(r"\s+", " ", str(s)).strip().upper()
+        lib_norm = releve["libelle"].map(norm)
+        def marquer(m):
+            if m.any():
+                releve.loc[m[m].index[0], ["_utilise", "_deja"]] = True
+
+        for _, r in deja.iterrows():
+            ref = str(r.get("ref_releve") or "")
+            segments = SEG_RE.findall(ref)
+            if segments:   # lettrage manuel : plusieurs lignes « LIB [AAAA-MM-JJ 12.34] »
+                for lib, d_seg, mnt_seg in segments:
+                    libre = ((~releve["_utilise"])
+                             & (releve["date"].dt.normalize() == pd.Timestamp(d_seg))
+                             & ((releve["montant"] - float(mnt_seg)).abs() <= 0.005))
+                    m = libre & (lib_norm == norm(lib))
+                    marquer(m if m.any() else libre)
+                continue
+            d_rel = pd.Timestamp(r["date_releve"]).normalize()
+            libre = (~releve["_utilise"]) & (releve["date"].dt.normalize() == d_rel)
+            m = libre & (lib_norm == norm(ref))
+            if not m.any():
+                m = libre & ((releve["montant"] - float(r["montant_ttc"])).abs() <= 0.005)
+            marquer(m)
 
     a_traiter = df_ndf[df_ndf["statut"] == "A rapprocher"] if not df_ndf.empty else df_ndf
     suggestions, sans_ligne = [], []
@@ -459,7 +490,8 @@ def rapprocher(df_ndf: pd.DataFrame, df_releve: pd.DataFrame,
                       & (ecart_mnt <= tol_montant + 0.005)
                       & (ecart_j <= tol_jours)]
         if cand.empty:
-            ligne = {"Date": d.strftime("%d/%m/%Y"), "Fournisseur": ndf["fournisseur"],
+            ligne = {"_id": ndf["id"], "Date": d.strftime("%d/%m/%Y"),
+                     "Fournisseur": ndf["fournisseur"],
                      "Montant TTC": ttc, "Moyen": ndf.get("moyen_paiement")}
             # Diagnostic : ligne du relevé la plus proche en montant
             if not releve.empty:
@@ -483,12 +515,30 @@ def rapprocher(df_ndf: pd.DataFrame, df_releve: pd.DataFrame,
             "ref_releve": str(best.get("libelle", "")),
             "date_releve": best["date"].date(),
         })
+    orph_raw = [{"date": r["date"], "libelle": str(r["libelle"]), "montant": float(r["montant"])}
+                for _, r in releve[~releve["_utilise"]].iterrows()]
     orphelines = releve[~releve["_utilise"]][["date", "libelle", "montant"]].copy()
     orphelines["date"] = orphelines["date"].dt.strftime("%d/%m/%Y")
     return {"suggestions": suggestions, "sans_ligne": sans_ligne,
             "orphelines": orphelines.rename(columns={"date": "Date", "libelle": "Libellé",
                                                       "montant": "Montant"}),
-            "nb_ndf": len(a_traiter), "nb_lignes": len(releve)}
+            "nb_ndf": len(a_traiter), "nb_lignes": len(releve),
+            "nb_deja": int(releve["_deja"].sum()), "orph_raw": orph_raw}
+
+
+SEG_RE = re.compile(r"([^|\[]+?) \[(\d{4}-\d{2}-\d{2}) (-?[\d.]+)\]")
+
+
+def lettrer_manuellement(ndf_id, lignes: list[dict], commentaire: str):
+    """Rapproche un frais avec une ou plusieurs lignes du relevé (échanges SNCF…)."""
+    ref = " | ".join(f"{l['libelle'].strip()} [{l['date']:%Y-%m-%d} {l['montant']:.2f}]"
+                     for l in lignes)
+    sb.table("notes_de_frais").update({
+        "statut": "Rapproché",
+        "ref_releve": ref,
+        "date_releve": str(max(l["date"] for l in lignes).date()),
+        "commentaire": commentaire or None,
+    }).eq("id", ndf_id).execute()
 
 
 def valider_suggestion(s: dict):
@@ -815,13 +865,19 @@ with tab_rappro:
         tol_mnt = c2.number_input("Tolérance sur le montant (€)", 0.0, 50.0, 0.0, 0.5,
                                   help="Utile pour les paiements en devise avec frais bancaires.")
         if st.button("🔍 Lancer le rapprochement", type="primary", use_container_width=True):
+            st.session_state["rappro_params"] = (tol, tol_mnt)
             st.session_state["rappro"] = rapprocher(df_cible, rel, tol, tol_mnt)
+        elif st.session_state.pop("rappro_refresh", False) and "rappro_params" in st.session_state:
+            st.session_state["rappro"] = rapprocher(df_cible, rel,
+                                                    *st.session_state["rappro_params"])
 
     # --- Résultats ---
     res = st.session_state.get("rappro")
     if res:
         st.divider()
-        m1, m2, m3 = st.columns(3)
+        m0, m1, m2, m3 = st.columns(4)
+        m0.metric("Lignes déjà rapprochées", res.get("nb_deja", 0),
+                  help="Lettrées lors d'un rapprochement précédent")
         m1.metric("Correspondances proposées", len(res["suggestions"]))
         m2.metric("Frais sans ligne bancaire", len(res["sans_ligne"]),
                   help=f"sur {res['nb_ndf']} frais « à rapprocher »")
@@ -837,11 +893,18 @@ with tab_rappro:
 
         if res["suggestions"]:
             st.subheader("✅ Correspondances proposées")
-            if st.button(f"Tout valider ({len(res['suggestions'])})", type="primary"):
-                for s in res["suggestions"]:
+            exactes = [s for s in res["suggestions"]
+                       if abs(s["montant_releve"] - s["montant"]) <= 0.005]
+            if exactes and st.button(f"Tout valider — correspondances exactes ({len(exactes)})",
+                                     type="primary"):
+                for s in exactes:
                     valider_suggestion(s)
-                res["suggestions"] = []
+                ids = {s["id"] for s in exactes}
+                res["suggestions"] = [x for x in res["suggestions"] if x["id"] not in ids]
                 st.rerun()
+            if len(exactes) < len(res["suggestions"]):
+                st.caption("Les correspondances avec un écart de montant se valident une par "
+                           "une, après vérification (pourboire, frais bancaires…).")
             for s in list(res["suggestions"]):
                 c1, c2 = st.columns([5, 1])
                 ecart = (f" · écart {s['montant_releve'] - s['montant']:+.2f} €"
@@ -860,7 +923,8 @@ with tab_rappro:
             with st.expander(f"🧾 Frais sans ligne bancaire ({len(res['sans_ligne'])}) — "
                              "payés autrement (CB perso, espèces) ou sur une autre période ?",
                              expanded=not res["suggestions"]):
-                st.dataframe(pd.DataFrame(res["sans_ligne"]),
+                st.dataframe(pd.DataFrame(res["sans_ligne"]).drop(columns=["_id"],
+                                                                     errors="ignore"),
                              use_container_width=True, hide_index=True)
         if not res["orphelines"].empty:
             with st.expander(f"🐉 Lignes bancaires sans justificatif "
@@ -868,6 +932,51 @@ with tab_rappro:
                 st.dataframe(res["orphelines"], use_container_width=True, hide_index=True,
                              column_config={"Montant": st.column_config.NumberColumn(
                                  format="%.2f €")})
+
+        # --- Lettrage manuel : 1 frais ↔ 1 ou plusieurs lignes ---
+        frais_dispo = {x["_id"]: f"{x['Date']} — {x['Fournisseur']} — {x['Montant TTC']:.2f} €"
+                       for x in res["sans_ligne"] if x.get("_id")}
+        frais_dispo.update({x["id"]: f"{pd.Timestamp(x['date_facture']):%d/%m/%Y} — "
+                                     f"{x['fournisseur']} — {x['montant']:.2f} €"
+                            for x in res["suggestions"]})
+        montants_frais = {x["_id"]: x["Montant TTC"] for x in res["sans_ligne"] if x.get("_id")}
+        montants_frais.update({x["id"]: x["montant"] for x in res["suggestions"]})
+
+        lignes_dispo = list(res.get("orph_raw", []))
+        lignes_dispo += [{"date": pd.Timestamp(x["date_releve"]), "libelle": x["ref_releve"],
+                          "montant": x["montant_releve"]} for x in res["suggestions"]]
+        lignes_dispo.sort(key=lambda l: l["date"])
+
+        if frais_dispo and lignes_dispo:
+            with st.expander("🔗 Lettrage manuel — un frais ↔ une ou plusieurs lignes "
+                             "(échanges SNCF, paiements fractionnés, pourboires…)"):
+                f_id = st.selectbox("Frais", list(frais_dispo.keys()),
+                                    format_func=lambda k: frais_dispo[k], key="lm_frais")
+                idx = st.multiselect(
+                    "Ligne(s) du relevé correspondantes", range(len(lignes_dispo)),
+                    format_func=lambda i: (f"{lignes_dispo[i]['date']:%d/%m/%Y} — "
+                                           f"{lignes_dispo[i]['libelle'][:50]} — "
+                                           f"{lignes_dispo[i]['montant']:.2f} €"),
+                    key=f"lm_lignes_{f_id}",
+                )
+                if idx:
+                    total = sum(lignes_dispo[i]["montant"] for i in idx)
+                    ecart = round(total - float(montants_frais[f_id]), 2)
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Total des lignes", f"{total:,.2f} €")
+                    c2.metric("Montant du frais", f"{float(montants_frais[f_id]):,.2f} €")
+                    c3.metric("Écart", f"{ecart:+,.2f} €")
+                    comm = st.text_input(
+                        "Commentaire (repris dans l'export compta)",
+                        value="" if abs(ecart) < 0.005 else
+                        f"Écart {ecart:+.2f} € — échange de billet / complément",
+                        key=f"lm_comm_{f_id}",
+                    )
+                    if st.button("🔗 Lettrer ce frais", type="primary", key=f"lm_ok_{f_id}"):
+                        lettrer_manuellement(f_id, [lignes_dispo[i] for i in idx], comm)
+                        st.session_state["rappro_refresh"] = True
+                        st.success("Frais lettré ✔️")
+                        st.rerun()
 
     # Clôture d'un relevé déposé → notifie le gestionnaire qui l'a déposé
     if releve_sel is not None and releve_sel["statut"] != "Rapproché":
